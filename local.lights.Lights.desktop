@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Lights
+Comment=Control WiZ smart bulbs
+Exec=lights
+Icon=preferences-desktop-color
+Categories=Utility;
