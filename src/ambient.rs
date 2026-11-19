@@ -222,22 +222,43 @@ fn sample(px: &[u8], w: u32, h: u32, stride: usize, bgr: bool) -> Option<RgbImag
     Some(img)
 }
 
-/// Average of pixels weighted by their saturation (greys don't count), saturation boosted,
-/// value maxed out (brightness is set by the slider).
-pub fn ambient_color(img: &RgbImage) -> [u8; 3] {
-    let (mut sum, mut total) = ([0u64; 3], 0u64);
+/// Hue slices of the histogram used by `top_colors`.
+const BINS: usize = 12;
+
+/// Up to `n` most used hues, most used first, with their share in %. Never empty.
+/// Pixels weigh by their saturation (greys don't count); each hue is the weighted average
+/// of its pixels, saturation boosted, value maxed out (brightness is set by the slider).
+pub fn top_colors(img: &RgbImage, n: usize) -> Vec<([u8; 3], u8)> {
+    let mut bins = [([0u64; 3], 0u64); BINS];
     for p in img.pixels() {
         let w = (p.0.iter().max().unwrap() - p.0.iter().min().unwrap()) as u64;
+        if w == 0 {
+            continue;
+        }
+        // Shifted by half a slice so that red (hue 0) is not split in two.
+        let h = (rgb_to_hue_sat(p.0).0 as usize + 65536 / BINS / 2) % 65536;
+        let (sum, total) = &mut bins[h * BINS / 65536];
         for i in 0..3 {
             sum[i] += p[i] as u64 * w;
         }
-        total += w;
+        *total += w;
     }
+    let total: u64 = bins.iter().map(|b| b.1).sum();
     if total == 0 {
-        return [255, 255, 255];
+        return vec![([255, 255, 255], 100)];
     }
-    let (h, s) = rgb_to_hue_sat(sum.map(|c| (c / total) as u8));
-    // Nearly neutral screen: hue is meaningless, stay white.
+    bins.sort_by_key(|b| std::cmp::Reverse(b.1));
+    bins.iter()
+        .take_while(|b| b.1 > 0)
+        .take(n.max(1))
+        .map(|(sum, w)| (boost(sum.map(|c| (c / w) as u8)), (w * 100 / total) as u8))
+        .collect()
+}
+
+/// Saturation doubled, value maxed out.
+fn boost(c: [u8; 3]) -> [u8; 3] {
+    let (h, s) = rgb_to_hue_sat(c);
+    // Nearly neutral: hue is meaningless, stay white.
     if s < 20 {
         return [255, 255, 255];
     }
@@ -286,19 +307,28 @@ pub fn is_close(a: [u8; 3], b: [u8; 3]) -> bool {
 mod tests {
     use super::*;
 
+    fn ambient_color(img: &RgbImage) -> [u8; 3] {
+        top_colors(img, 1)[0].0
+    }
+
     #[test]
     fn color() {
         let red = RgbImage::from_pixel(4, 4, image::Rgb([200, 0, 0]));
         assert_eq!(ambient_color(&red), [255, 0, 0]);
+        // 3/4 red, 1/4 blue: red first, then blue; asking for more colors than present.
         let mut mix = RgbImage::from_pixel(4, 4, image::Rgb([255, 0, 0]));
-        for x in 0..2 {
-            for y in 0..4 {
-                mix.put_pixel(x, y, image::Rgb([0, 0, 255]));
-            }
+        for y in 0..4 {
+            mix.put_pixel(0, y, image::Rgb([0, 0, 255]));
         }
-        assert_eq!(ambient_color(&mix), [255, 0, 255]);
+        assert_eq!(top_colors(&mix, 5), vec![([255, 0, 0], 75), ([0, 0, 255], 25)]);
+        // Reds on both sides of hue 0 fall in the same slice.
+        let mut reds = RgbImage::from_pixel(2, 1, image::Rgb([255, 0, 8]));
+        reds.put_pixel(1, 0, image::Rgb([255, 8, 0]));
+        assert_eq!(top_colors(&reds, 5).len(), 1);
         let grey = RgbImage::from_pixel(4, 4, image::Rgb([90, 95, 92]));
         assert_eq!(ambient_color(&grey), [255, 255, 255]);
+        let black = RgbImage::from_pixel(2, 2, image::Rgb([0, 0, 0]));
+        assert_eq!(top_colors(&black, 3), vec![([255, 255, 255], 100)]);
         // Slightly orange -> clear orange.
         let [r, g, b] = ambient_color(&RgbImage::from_pixel(2, 2, image::Rgb([180, 140, 110])));
         assert!(r == 255 && g > b && b < 120, "{r} {g} {b}");

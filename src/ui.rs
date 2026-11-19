@@ -90,6 +90,28 @@ pub fn dot(ui: &mut egui::Ui, color: Color32) {
     ui.painter().circle_filled(rect.center(), 4.0, color);
 }
 
+/// Bulb number; the primary (index 0) stands out.
+pub fn badge(ui: &mut egui::Ui, index: usize) {
+    let (fill, text) = if index == 0 { (ACCENT, ON_ACCENT) } else { (STROKE, TEXT) };
+    Frame::new()
+        .fill(fill)
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(7, 2))
+        .show(ui, |ui| ui.label(RichText::new((index + 1).to_string()).strong().color(text)));
+}
+
+/// Six-dot grip to drag a card.
+pub fn drag_handle(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(14.0, 20.0), egui::Sense::drag());
+    let color = if resp.hovered() || resp.dragged() { TEXT } else { MUTED };
+    for x in [-3.0, 3.0] {
+        for y in [-6.0, 0.0, 6.0] {
+            ui.painter().circle_filled(rect.center() + vec2(x, y), 1.5, color);
+        }
+    }
+    resp.on_hover_text("Drag to reorder")
+}
+
 /// Framed keyboard key.
 pub fn kbd(ui: &mut egui::Ui, text: &str) {
     Frame::new()

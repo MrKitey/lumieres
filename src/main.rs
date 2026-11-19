@@ -5,7 +5,7 @@ mod wiz;
 
 use eframe::egui;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 /// Must match the installed .desktop file name (see local.lights.Lights.desktop).
 #[cfg(target_os = "linux")]
 const APP_ID: &str = "local.lights.Lights";
+
+/// Max ambient colors; always extracted so the UI can reapply without a new capture.
+const MAX_COLORS: usize = 5;
 
 #[derive(Clone)]
 struct Bulb {
@@ -28,17 +31,21 @@ struct Bulb {
 enum Msg {
     Found(Vec<Bulb>),
     Status(String),
-    Ambient([u8; 3], egui::ColorImage),
+    Ambient(Palette, egui::ColorImage),
     Shortcut(String),
 }
 
 type Bulbs = Arc<Mutex<Vec<Bulb>>>;
+/// Ambient colors, most used first, with their share in %.
+type Palette = Vec<([u8; 3], u8)>;
 
 struct App {
     bulbs: Bulbs,
     ambient_on: Arc<AtomicBool>,
     ambient_secs: Arc<AtomicU64>,
-    ambient_last: Option<([u8; 3], egui::TextureHandle, String)>,
+    ambient_n: Arc<AtomicUsize>,
+    ambient_last: Option<(Palette, egui::TextureHandle, String)>,
+    order: Vec<String>, // bulb IPs, primary first; keeps offline bulbs
     history: Vec<[u8; 3]>, // captured colors, most recent first
     shortcut: String,
     status: String,
@@ -68,9 +75,33 @@ fn worker(rx: Receiver<Bulb>, tx: Sender<Msg>, ctx: egui::Context) {
     }
 }
 
+/// Bulb n°i gets color i; the last color repeats on the remaining bulbs, extra colors are ignored.
+fn apply_ambient(bulbs: &mut [Bulb], colors: &[[u8; 3]], cmd: &Sender<Bulb>) {
+    for (i, b) in bulbs.iter_mut().enumerate().filter(|(_, b)| b.ambient && b.on) {
+        b.rgb = colors[i.min(colors.len() - 1)];
+        (b.wiz.mode, b.wiz.c, b.wiz.w) = (wiz::Mode::Color, 0, 0);
+        cmd.send(b.clone()).ok();
+    }
+}
+
+/// Current bulb IPs first, then the saved ones not found this time.
+fn sync_order(order: &mut Vec<String>, bulbs: &[Bulb]) {
+    let mut ips: Vec<String> = bulbs.iter().map(|b| b.ip.clone()).collect();
+    ips.extend(order.drain(..).filter(|ip| !bulbs.iter().any(|b| b.ip == *ip)));
+    *order = ips;
+}
+
 /// Ambient mode: runs on its own thread, since the UI may stop repainting while the window is hidden.
-fn ambient_loop(bulbs: Bulbs, on: Arc<AtomicBool>, secs: Arc<AtomicU64>, cmd: Sender<Bulb>, tx: Sender<Msg>, ctx: egui::Context) {
-    let mut last: Option<[u8; 3]> = None;
+fn ambient_loop(
+    bulbs: Bulbs,
+    on: Arc<AtomicBool>,
+    secs: Arc<AtomicU64>,
+    n: Arc<AtomicUsize>,
+    cmd: Sender<Bulb>,
+    tx: Sender<Msg>,
+    ctx: egui::Context,
+) {
+    let mut last: Option<Vec<[u8; 3]>> = None;
     loop {
         let was_on = on.load(Relaxed);
         if !was_on {
@@ -80,18 +111,17 @@ fn ambient_loop(bulbs: Bulbs, on: Arc<AtomicBool>, secs: Arc<AtomicU64>, cmd: Se
         if was_on && !bulbs.lock().unwrap().is_empty() {
             match ambient::capture() {
                 Ok(thumb) => {
-                    let rgb = ambient::ambient_color(&thumb);
-                    let skip = last.is_some_and(|l| ambient::is_close(l, rgb));
+                    let top = ambient::top_colors(&thumb, MAX_COLORS);
+                    let colors: Vec<_> = top.iter().take(n.load(Relaxed)).map(|c| c.0).collect();
+                    let skip = last.as_ref().is_some_and(|l| {
+                        l.len() == colors.len() && l.iter().zip(&colors).all(|(&a, &b)| ambient::is_close(a, b))
+                    });
                     if !skip {
-                        last = Some(rgb);
-                    }
-                    for b in bulbs.lock().unwrap().iter_mut().filter(|b| !skip && b.ambient && b.on) {
-                        b.rgb = rgb;
-                        (b.wiz.mode, b.wiz.c, b.wiz.w) = (wiz::Mode::Color, 0, 0);
-                        cmd.send(b.clone()).ok();
+                        apply_ambient(&mut bulbs.lock().unwrap(), &colors, &cmd);
+                        last = Some(colors);
                     }
                     let size = [thumb.width() as usize, thumb.height() as usize];
-                    tx.send(Msg::Ambient(rgb, egui::ColorImage::from_rgb(size, thumb.as_raw()))).ok();
+                    tx.send(Msg::Ambient(top, egui::ColorImage::from_rgb(size, thumb.as_raw()))).ok();
                 }
                 Err(e) => {
                     // Otherwise a refusal in the portal dialog would reopen it every interval.
@@ -154,6 +184,8 @@ impl App {
     fn new(cc: &eframe::CreationContext) -> Self {
         let secs = cc.storage.and_then(|s| eframe::get_value::<u64>(s, "ambient_secs")).unwrap_or(60);
         let history = cc.storage.and_then(|s| eframe::get_value(s, "history")).unwrap_or_default();
+        let order = cc.storage.and_then(|s| eframe::get_value(s, "order")).unwrap_or_default();
+        let n = cc.storage.and_then(|s| eframe::get_value::<usize>(s, "ambient_colors")).unwrap_or(1).clamp(1, MAX_COLORS);
         ui::theme(&cc.egui_ctx);
         let (tx, rx) = channel();
         let (cmd, cmd_rx) = channel();
@@ -161,9 +193,17 @@ impl App {
         thread::spawn(move || worker(cmd_rx, wtx, ctx));
         let bulbs = Bulbs::default();
         let (ambient_on, ambient_secs) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(secs)));
-        let (b, o, s, c, t, ctx) =
-            (bulbs.clone(), ambient_on.clone(), ambient_secs.clone(), cmd.clone(), tx.clone(), cc.egui_ctx.clone());
-        thread::spawn(move || ambient_loop(b, o, s, c, t, ctx));
+        let ambient_n = Arc::new(AtomicUsize::new(n));
+        let (b, o, s, n, c, t, ctx) = (
+            bulbs.clone(),
+            ambient_on.clone(),
+            ambient_secs.clone(),
+            ambient_n.clone(),
+            cmd.clone(),
+            tx.clone(),
+            cc.egui_ctx.clone(),
+        );
+        thread::spawn(move || ambient_loop(b, o, s, n, c, t, ctx));
         #[cfg(target_os = "linux")]
         {
             let (b, o, t, ctx) = (bulbs.clone(), ambient_on.clone(), tx.clone(), cc.egui_ctx.clone());
@@ -173,7 +213,9 @@ impl App {
             bulbs,
             ambient_on,
             ambient_secs,
+            ambient_n,
             ambient_last: None,
+            order,
             history,
             shortcut: "…".into(),
             status: String::new(),
@@ -233,15 +275,18 @@ impl eframe::App for App {
                             b.ambient = o.ambient;
                         }
                     }
+                    bulbs.sort_by_key(|b| self.order.iter().position(|ip| *ip == b.ip).unwrap_or(usize::MAX));
+                    sync_order(&mut self.order, &bulbs);
                     *old = bulbs;
                 }
                 Msg::Status(s) => self.status = s,
-                Msg::Ambient(rgb, img) => {
+                Msg::Ambient(top, img) => {
+                    let rgb = top[0].0;
                     let tex = ctx.load_texture("ambient", img, Default::default());
                     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                     // shortcut: UTC time (no timezone crate); add chrono/time if local time matters.
                     let time = format!("{:02}:{:02}:{:02} UTC", secs / 3600 % 24, secs / 60 % 60, secs % 60);
-                    self.ambient_last = Some((rgb, tex, time));
+                    self.ambient_last = Some((top, tex, time));
                     if !self.history.first().is_some_and(|&h| ambient::is_close(h, rgb)) {
                         self.history.insert(0, rgb);
                         self.history.truncate(25);
@@ -256,6 +301,12 @@ impl eframe::App for App {
         let bulbs_arc = self.bulbs.clone();
         let mut bulbs = bulbs_arc.lock().unwrap();
         let ambient_on = self.ambient_on.load(Relaxed);
+        let n_colors = self.ambient_n.load(Relaxed);
+        // Colors actually used: the screen may show fewer hues than asked.
+        let n_used = self.ambient_last.as_ref().map_or(n_colors, |l| l.0.len().min(n_colors));
+        let color_of = |i: usize| i.min(n_used - 1);
+        let mut reapply = false; // ambient colors must follow a new order or color count
+        let mut moved: Option<(usize, usize)> = None;
 
         egui::Panel::top("header")
             .frame(egui::Frame::new().fill(ui::BG).inner_margin(Margin { left: 24, right: 24, top: 20, bottom: 12 }))
@@ -322,7 +373,8 @@ impl eframe::App for App {
                                 }
                             });
                         });
-                        if let Some((c, tex, time)) = &self.ambient_last {
+                        if let Some((top, tex, time)) = &self.ambient_last {
+                            let c = &top[0].0;
                             let img = egui::Image::new(tex)
                                 .max_width(ui.available_width())
                                 .corner_radius(12)
@@ -341,6 +393,58 @@ impl eframe::App for App {
                             ui.label(ui::muted(format!("Last capture: {time}")));
                         } else {
                             ui.label(ui::muted("No capture yet."));
+                        }
+                        let mut n = n_colors;
+                        if ui::labeled(ui, "Most used colors", n.to_string(), Slider::new(&mut n, 1..=MAX_COLORS)) {
+                            self.ambient_n.store(n, Relaxed);
+                            reapply = true;
+                        }
+                        let nb = bulbs.len();
+                        if let Some((top, ..)) = &self.ambient_last {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let w = (ui.available_width() - 4.0 * 8.0) / MAX_COLORS as f32;
+                                for (k, (c, pct)) in top.iter().take(n_colors).enumerate() {
+                                    let ignored = k >= nb;
+                                    ui.vertical(|ui| {
+                                        ui.set_width(w);
+                                        let (rect, _) = ui.allocate_exact_size(vec2(w, 36.0), egui::Sense::hover());
+                                        let alpha = if ignored { 0.35 } else { 1.0 };
+                                        ui.painter().rect_filled(rect, 10, ui::rgb(*c).gamma_multiply(alpha));
+                                        ui.label(RichText::new(format!("Color {}", k + 1)).size(12.0).strong());
+                                        let note = if ignored { "ignored".into() } else { format!("{pct} %") };
+                                        ui.label(ui::muted(note).size(12.0));
+                                    });
+                                }
+                            });
+                        }
+                        if nb > 0 {
+                            let rule = if n_used == 1 {
+                                "Color 1 is applied to all bulbs.".to_string()
+                            } else if n_used > nb {
+                                format!("Color 1 on the primary bulb, then in order. Colors after {nb} are ignored.")
+                            } else if n_used < nb {
+                                format!("Color 1 on the primary bulb, then in order. Color {n_used} repeats on the remaining bulbs.")
+                            } else {
+                                "Color 1 on the primary bulb, then one color per bulb in order.".to_string()
+                            };
+                            ui.label(ui::muted(rule).size(12.0));
+                            ui.separator();
+                            ui.label(RichText::new("Bulb mapping").strong());
+                            for (i, b) in bulbs.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui::badge(ui, i);
+                                    ui.label(format!("WiZ {}", b.ip));
+                                    ui.with_layout(rtl(), |ui| {
+                                        ui.label(ui::muted(format!("Color {}", color_of(i) + 1)));
+                                        if let Some((top, ..)) = &self.ambient_last {
+                                            let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
+                                            ui.painter().circle_filled(rect.center(), 8.0, ui::rgb(top[color_of(i)].0));
+                                        }
+                                    });
+                                });
+                            }
+                            ui.separator();
                         }
                         let mut secs = self.ambient_secs.load(Relaxed);
                         if ui::labeled(ui, "Capture interval", format!("{secs} s"), Slider::new(&mut secs, 5..=600)) {
@@ -456,23 +560,40 @@ impl eframe::App for App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Bulbs").size(15.0).strong());
                         let n = bulbs.iter().filter(|b| b.on).count();
-                        ui.with_layout(rtl(), |ui| ui.label(ui::muted(format!("{n} on of {}", bulbs.len()))));
+                        let text = format!("{n} on of {} · drag to reorder, #1 = primary", bulbs.len());
+                        ui.with_layout(rtl(), |ui| ui.label(ui::muted(text)));
                     });
                     if bulbs.is_empty() {
                         ui.label(ui::muted("No bulbs. Run a search."));
                     }
                     let cols = ((ui.available_width() + 14.0) / 264.0).floor().max(1.0) as usize;
+                    let dragging = egui::DragAndDrop::has_payload_of_type::<usize>(ctx);
                     ui.columns(cols, |cs| {
                         for (i, b) in bulbs.iter_mut().enumerate() {
                             let ui = &mut cs[i % cols];
-                            ui.push_id(b.ip.clone(), |ui| {
+                            let card = ui.push_id(b.ip.clone(), |ui| {
                                 ui::card(ui, 16, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui::drag_handle(ui).dnd_set_drag_payload(i);
+                                        ui::badge(ui, i);
+                                        ui.with_layout(rtl(), |ui| {
+                                            if i == 0 {
+                                                ui.label(RichText::new("★ Primary").color(ui::ACCENT).strong());
+                                            } else if ui.button("☆ Set primary").clicked() {
+                                                moved = Some((i, 0));
+                                            }
+                                        });
+                                    });
                                     let mut changed = false;
                                     ui.horizontal(|ui| {
                                         ui::orb(ui, 40.0, b.rgb, b.on, b.bri);
                                         ui.vertical(|ui| {
                                             let mode = ui::mode_name(b.wiz.mode);
-                                            let status = if b.on { format!("{mode} · {}", ui::hex(b.rgb)) } else { "Off".into() };
+                                            let status = match (b.on, ambient_on && b.ambient) {
+                                                (false, _) => "Off".into(),
+                                                (true, true) => format!("Ambient · color {}", color_of(i) + 1),
+                                                (true, false) => format!("{mode} · {}", ui::hex(b.rgb)),
+                                            };
                                             ui.label(RichText::new(format!("WiZ {}", b.ip)).strong());
                                             ui.label(ui::muted(status).size(12.0));
                                         });
@@ -486,17 +607,47 @@ impl eframe::App for App {
                                         self.cmd.send(b.clone()).ok();
                                     }
                                 });
-                            });
+                            })
+                            .response;
+                            if dragging && card.container_contains_pointer() {
+                                let ring = Stroke::new(2.0, ui::ACCENT);
+                                ui.painter().rect_stroke(card.rect, 16, ring, egui::StrokeKind::Inside);
+                                if ui.input(|i| i.pointer.any_released())
+                                    && let Some(from) = egui::DragAndDrop::take_payload::<usize>(ctx)
+                                {
+                                    moved = Some((*from, i));
+                                }
+                            }
                             ui.add_space(6.0);
                         }
                     });
                 });
             });
+
+        // Payload index may be stale if a search replaced the list mid-drag.
+        if let Some((from, to)) = moved
+            && from != to
+            && from.max(to) < bulbs.len()
+        {
+            let b = bulbs.remove(from);
+            bulbs.insert(to, b);
+            sync_order(&mut self.order, &bulbs);
+            reapply = true;
+        }
+        if reapply
+            && ambient_on
+            && let Some((top, ..)) = &self.ambient_last
+        {
+            let colors: Vec<_> = top.iter().take(self.ambient_n.load(Relaxed)).map(|c| c.0).collect();
+            apply_ambient(&mut bulbs, &colors, &self.cmd);
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "ambient_secs", &self.ambient_secs.load(Relaxed));
         eframe::set_value(storage, "history", &self.history);
+        eframe::set_value(storage, "order", &self.order);
+        eframe::set_value(storage, "ambient_colors", &self.ambient_n.load(Relaxed));
     }
 }
 
@@ -511,4 +662,41 @@ fn main() -> eframe::Result {
         eframe::NativeOptions::default(),
         Box::new(|cc| Ok(Box::new(App::new(cc)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bulbs(n: usize) -> Vec<Bulb> {
+        let b = |i| Bulb { ip: format!("10.0.0.{i}"), on: true, rgb: [0; 3], bri: 100, wiz: Default::default(), ambient: true };
+        (0..n).map(b).collect()
+    }
+
+    #[test]
+    fn ambient_spread() {
+        let (cmd, _rx) = channel();
+        let (r, g, b) = ([255, 0, 0], [0, 255, 0], [0, 0, 255]);
+        let rgbs = |bs: &[Bulb]| bs.iter().map(|b| b.rgb).collect::<Vec<_>>();
+        // More bulbs than colors: the last color repeats.
+        let mut bs = bulbs(3);
+        apply_ambient(&mut bs, &[r, g], &cmd);
+        assert_eq!(rgbs(&bs), [r, g, g]);
+        // More colors than bulbs: extra colors ignored.
+        let mut bs = bulbs(2);
+        apply_ambient(&mut bs, &[r, g, b], &cmd);
+        assert_eq!(rgbs(&bs), [r, g]);
+        // Fixed rank: an excluded bulb keeps its slot.
+        let mut bs = bulbs(3);
+        bs[0].ambient = false;
+        apply_ambient(&mut bs, &[r, g, b], &cmd);
+        assert_eq!(rgbs(&bs), [[0; 3], g, b]);
+    }
+
+    #[test]
+    fn order_keeps_offline() {
+        let mut order = vec!["10.0.0.9".to_string(), "10.0.0.1".to_string()];
+        sync_order(&mut order, &bulbs(2));
+        assert_eq!(order, ["10.0.0.0", "10.0.0.1", "10.0.0.9"]);
+    }
 }
