@@ -1,4 +1,4 @@
-# Lights
+# Lumières
 
 A small desktop app (Rust + egui) to control **WiZ** smart bulbs on your local network.
 
