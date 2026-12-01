@@ -1,4 +1,4 @@
-# Lumières
+# Lights
 
 A small desktop app (Rust + egui) to control **WiZ** smart bulbs on your local network.
 
@@ -7,6 +7,8 @@ A small desktop app (Rust + egui) to control **WiZ** smart bulbs on your local n
 - WiZ modes: **Color** (RGB, plus warm and cool white), **White** (2200–6500 K) and 32 **scenes** with adjustable speed.
 - **Ambient mode**: bulbs take the dominant color of your screen, with a global keyboard shortcut to turn it on or off.
 - **Color history**: the last 25 captured colors; click a swatch to apply it.
+
+[![1](images/1.png)](images/1.png)
 
 ## Requirements
 
