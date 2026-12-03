@@ -46,7 +46,7 @@ struct App {
     ambient_n: Arc<AtomicUsize>,
     ambient_last: Option<(Palette, egui::TextureHandle, String)>,
     order: Vec<String>, // bulb IPs, primary first; keeps offline bulbs
-    history: Vec<[u8; 3]>, // captured colors, most recent first
+    history: Vec<Vec<[u8; 3]>>, // applied ambients, most recent first
     shortcut: String,
     status: String,
     searching: bool,
@@ -84,6 +84,11 @@ fn apply_ambient(bulbs: &mut [Bulb], colors: &[[u8; 3]], cmd: &Sender<Bulb>) {
     }
 }
 
+/// Same colors in the same order, within `is_close` tolerance.
+fn same_ambient(a: &[[u8; 3]], b: &[[u8; 3]]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| ambient::is_close(x, y))
+}
+
 /// Current bulb IPs first, then the saved ones not found this time.
 fn sync_order(order: &mut Vec<String>, bulbs: &[Bulb]) {
     let mut ips: Vec<String> = bulbs.iter().map(|b| b.ip.clone()).collect();
@@ -113,9 +118,7 @@ fn ambient_loop(
                 Ok(thumb) => {
                     let top = ambient::top_colors(&thumb, MAX_COLORS);
                     let colors: Vec<_> = top.iter().take(n.load(Relaxed)).map(|c| c.0).collect();
-                    let skip = last.as_ref().is_some_and(|l| {
-                        l.len() == colors.len() && l.iter().zip(&colors).all(|(&a, &b)| ambient::is_close(a, b))
-                    });
+                    let skip = last.as_ref().is_some_and(|l| same_ambient(l, &colors));
                     if !skip {
                         apply_ambient(&mut bulbs.lock().unwrap(), &colors, &cmd);
                         last = Some(colors);
@@ -183,7 +186,7 @@ fn shortcut_loop(bulbs: Bulbs, on: Arc<AtomicBool>, tx: Sender<Msg>, ctx: egui::
 impl App {
     fn new(cc: &eframe::CreationContext) -> Self {
         let secs = cc.storage.and_then(|s| eframe::get_value::<u64>(s, "ambient_secs")).unwrap_or(60);
-        let history = cc.storage.and_then(|s| eframe::get_value(s, "history")).unwrap_or_default();
+        let history = cc.storage.and_then(|s| eframe::get_value(s, "ambient_history")).unwrap_or_default();
         let order = cc.storage.and_then(|s| eframe::get_value(s, "order")).unwrap_or_default();
         let n = cc.storage.and_then(|s| eframe::get_value::<usize>(s, "ambient_colors")).unwrap_or(1).clamp(1, MAX_COLORS);
         ui::theme(&cc.egui_ctx);
@@ -281,15 +284,15 @@ impl eframe::App for App {
                 }
                 Msg::Status(s) => self.status = s,
                 Msg::Ambient(top, img) => {
-                    let rgb = top[0].0;
+                    let colors: Vec<_> = top.iter().take(self.ambient_n.load(Relaxed)).map(|c| c.0).collect();
                     let tex = ctx.load_texture("ambient", img, Default::default());
                     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                     // shortcut: UTC time (no timezone crate); add chrono/time if local time matters.
                     let time = format!("{:02}:{:02}:{:02} UTC", secs / 3600 % 24, secs / 60 % 60, secs % 60);
                     self.ambient_last = Some((top, tex, time));
-                    if !self.history.first().is_some_and(|&h| ambient::is_close(h, rgb)) {
-                        self.history.insert(0, rgb);
-                        self.history.truncate(25);
+                    if !self.history.first().is_some_and(|h| same_ambient(h, &colors)) {
+                        self.history.insert(0, colors);
+                        self.history.truncate(10);
                     }
                 }
                 Msg::Shortcut(s) => self.shortcut = s,
@@ -469,43 +472,40 @@ impl eframe::App for App {
 
                     ui::card(ui, 18, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Color history").size(16.0).strong());
+                            ui.label(RichText::new("Ambient history").size(16.0).strong());
                             ui.with_layout(rtl(), |ui| {
                                 if ui.add(egui::Button::new(ui::muted("Clear")).frame(false)).clicked() {
                                     self.history.clear();
                                 }
                             });
                         });
-                        let gap = 10.0;
-                        let cell = (ui.available_width() - 5.0 * gap) / 6.0;
+                        let gap = 8.0;
+                        let w = (ui.available_width() - (MAX_COLORS - 1) as f32 * gap) / MAX_COLORS as f32;
                         ui.spacing_mut().item_spacing = vec2(gap, gap);
                         let mut picked = None;
-                        for row in self.history.chunks(6) {
-                            ui.horizontal(|ui| {
-                                for &c in row {
-                                    let (rect, resp) = ui.allocate_exact_size(vec2(cell, cell), egui::Sense::click());
-                                    if c == self.all_rgb {
-                                        let ring = Stroke::new(2.0, ui::ACCENT);
-                                        ui.painter().rect_stroke(rect.expand(3.0), 14, ring, egui::StrokeKind::Outside);
-                                    }
-                                    ui.painter().rect_filled(rect, 12, ui::rgb(c));
-                                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(ui::hex(c)).clicked() {
-                                        picked = Some(c);
-                                    }
+                        for (k, colors) in self.history.iter().enumerate() {
+                            let row = ui.horizontal(|ui| {
+                                for &c in colors {
+                                    let (rect, _) = ui.allocate_exact_size(vec2(w, 28.0), egui::Sense::hover());
+                                    ui.painter().rect_filled(rect, 8, ui::rgb(c));
                                 }
                             });
-                        }
-                        if let Some(c) = picked {
-                            // Otherwise the next capture would overwrite the picked color.
-                            self.ambient_on.store(false, Relaxed);
-                            self.all_rgb = c;
-                            for bulb in bulbs.iter_mut().filter(|b| b.ambient) {
-                                (bulb.on, bulb.rgb) = (true, c);
-                                (bulb.wiz.mode, bulb.wiz.c, bulb.wiz.w) = (wiz::Mode::Color, 0, 0);
-                                self.cmd.send(bulb.clone()).ok();
+                            let tip = colors.iter().map(|&c| ui::hex(c)).collect::<Vec<_>>().join("  ");
+                            let resp = ui.interact(row.response.rect, egui::Id::unique(("ambient_history", k)), egui::Sense::click());
+                            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
+                                picked = Some(k);
                             }
                         }
-                        ui.label(ui::muted("Click a swatch to apply it to the bulbs that follow ambient mode.").size(12.0));
+                        if let Some(colors) = picked.map(|k| self.history[k].clone()) {
+                            // Otherwise the next capture would overwrite the picked ambient.
+                            self.ambient_on.store(false, Relaxed);
+                            self.all_rgb = colors[0];
+                            for bulb in bulbs.iter_mut().filter(|b| b.ambient) {
+                                bulb.on = true;
+                            }
+                            apply_ambient(&mut bulbs, &colors, &self.cmd);
+                        }
+                        ui.label(ui::muted("Click an ambient to apply it to the bulbs that follow ambient mode.").size(12.0));
                     });
                 });
             });
@@ -645,7 +645,7 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "ambient_secs", &self.ambient_secs.load(Relaxed));
-        eframe::set_value(storage, "history", &self.history);
+        eframe::set_value(storage, "ambient_history", &self.history);
         eframe::set_value(storage, "order", &self.order);
         eframe::set_value(storage, "ambient_colors", &self.ambient_n.load(Relaxed));
     }
@@ -691,6 +691,14 @@ mod tests {
         bs[0].ambient = false;
         apply_ambient(&mut bs, &[r, g, b], &cmd);
         assert_eq!(rgbs(&bs), [[0; 3], g, b]);
+    }
+
+    #[test]
+    fn ambient_equality() {
+        let (r, g) = ([255, 0, 0], [0, 255, 0]);
+        assert!(same_ambient(&[r, g], &[[254, 1, 0], g]));
+        assert!(!same_ambient(&[r, g], &[r]));
+        assert!(!same_ambient(&[r, g], &[g, r]));
     }
 
     #[test]

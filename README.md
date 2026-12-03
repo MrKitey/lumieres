@@ -6,7 +6,7 @@ A small desktop app (Rust + egui) to control **WiZ** smart bulbs on your local n
 - On / off, brightness and color, for one bulb or all of them at once.
 - WiZ modes: **Color** (RGB, plus warm and cool white), **White** (2200–6500 K) and 32 **scenes** with adjustable speed.
 - **Ambient mode**: bulbs take the dominant color of your screen, with a global keyboard shortcut to turn it on or off.
-- **Color history**: the last 25 captured colors; click a swatch to apply it.
+- **Ambient history**: the last 10 applied ambients (all their colors); click one to apply it again.
 
 [![1](images/1.png)](images/1.png)
 
@@ -154,7 +154,7 @@ At every interval, the app:
 
 The last capture and the resulting color are shown in the app, so you can check what was seen (time in UTC). The capture is downscaled in memory and never written to disk.
 
-The mode is always **off at launch**. The interval and color history are remembered.
+The mode is always **off at launch**. The interval and ambient history are remembered.
 
 ### Global shortcut
 
